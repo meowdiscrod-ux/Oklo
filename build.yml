@@ -1,0 +1,93 @@
+name: Build client JAR from ZIP
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Find and extract project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(find . -type f -iname 'hiauua.zip' -not -path '*/.git/*' -print -quit)"
+          if [ -z "$archive" ]; then
+            archive="$(find . -type f -iname '*.zip' -not -path '*/.git/*' -print -quit)"
+          fi
+
+          search_root="$GITHUB_WORKSPACE"
+          if [ -n "$archive" ]; then
+            search_root="$RUNNER_TEMP/project-source"
+            mkdir -p "$search_root"
+            unzip -q "$GITHUB_WORKSPACE/${archive#./}" -d "$search_root"
+          fi
+
+          build_file="$(find "$search_root" -type f -name build.gradle -not -path '*/build/*' -print -quit)"
+          if [ -z "$build_file" ]; then
+            echo "Could not find build.gradle in the repository or extracted ZIP."
+            exit 1
+          fi
+
+          project_dir="$(dirname "$build_file")"
+          echo "PROJECT_DIR=$project_dir" >> "$GITHUB_ENV"
+          echo "Found project: $project_dir"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Install Gradle 9.5.1
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.5.1"
+
+      - name: Restore libraries and fonts omitted from the source export
+        shell: bash
+        run: |
+          set -euo pipefail
+          resources="$PROJECT_DIR/src/main/resources"
+          libraries="$resources/META-INF/jars"
+          fonts="$resources/assets/mochi/fonts"
+          mkdir -p "$libraries" "$fonts/licenses"
+          curl -fsSL --retry 3 "https://maven.meteordev.org/releases/meteordevelopment/orbit/0.2.4/orbit-0.2.4.jar" -o "$libraries/orbit-0.2.4.jar"
+          curl -fsSL --retry 3 "https://maven.meteordev.org/releases/io/github/racoondog/norbit/1.2.0/norbit-1.2.0.jar" -o "$libraries/norbit-1.2.0.jar"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz,wght%5D.ttf" -o "$fonts/Inter.ttf"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/Poppins-Medium.ttf" -o "$fonts/Poppins-Medium.ttf"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf" -o "$fonts/JetbrainsMono.ttf"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/OFL.txt" -o "$fonts/licenses/Inter-OFL.txt"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/OFL.txt" -o "$fonts/licenses/Poppins-OFL.txt"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/OFL.txt" -o "$fonts/licenses/JetBrainsMono-OFL.txt"
+
+      - name: Assemble JAR
+        run: gradle -p "$PROJECT_DIR" assemble
+
+      - name: Prepare downloadable client JAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/client-artifact"
+          find "$PROJECT_DIR/build/libs" -maxdepth 1 -type f -name '*.jar' ! -name '*-sources.jar' -exec cp {} "$RUNNER_TEMP/client-artifact/" \;
+          if [ -z "$(find "$RUNNER_TEMP/client-artifact" -type f -name '*.jar' -print -quit)" ]; then
+            echo "No client JAR was produced."
+            exit 1
+          fi
+
+      - name: Upload client JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: clarity-client-jar
+          path: ${{ runner.temp }}/client-artifact/*.jar
+          if-no-files-found: error
